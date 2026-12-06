@@ -20,11 +20,11 @@ This CIP examines how a potential weakening of elliptic-curve cryptography could
 
 The security of modern public key elliptic-curve cryptography is rooted in the assumption that certain mathematical problems are computationally hard to solve. More explicitly, recovering a secret key from its public key is theoretically possible, but the resources required by the best known attacks make it practically infeasible. This security depends on the gap between the work an attacker must perform and the computational resources available to them.
 
-The size of this gap is commonly expressed in **bits of security**. A security level of $s$ bits represents an estimated attack cost on the order of $2^s$ operations. For elliptic curves, generic attacks such as Pollard’s rho require work proportional to the square root of the subgroup order. Consequently, a subgroup of approximately $2^{256}$ elements provides roughly 128 bits of security. Each additional bit of security approximately doubles the required work ([NIST](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf)).
+The size of this gap is commonly expressed in **bits of security**. A security level of $s$ bits represents an estimated attack cost on the order of $2^s$ operations. For elliptic curves, generic attacks such as Pollard’s rho require work proportional to the square root of the subgroup order. Consequently, a subgroup of approximately $2^{256}$ elements provides roughly 128 bits of security. Each additional bit of security approximately doubles the required work.[^nist-sp800-57]
 
-Cardano uses Ed25519 signatures ([EdDSA](https://www.rfc-editor.org/rfc/rfc8032.html)) and an elliptic-curve verifiable random function (VRF) built over the curve **edwards25519**. This curve is a twisted Edwards form of Curve25519, with the same underlying discrete-logarithm difficulty. The Ed25519 signature scheme is commonly described as targeting approximately 128 bits of classical security ([SafeCurves](https://safecurves.cr.yp.to/rho.html)). Cardano’s [Praos VRF implementation](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf03/prove.c) and its [batch-compatible implementation](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf13_batchcompat/prove.c) also use the curve edwards25519. Although signatures and VRFs serve different purposes, both therefore depend on the hardness of the discrete-logarithm problem on the same curve.
+Cardano uses Ed25519 signatures[^rfc8032] and an elliptic-curve verifiable random function (VRF) built over the curve **edwards25519**. This curve is a twisted Edwards form of Curve25519, with the same underlying discrete-logarithm difficulty. The Ed25519 signature scheme is commonly described as targeting approximately 128 bits of classical security.[^safecurves] Cardano’s Praos VRF implementation[^praos-vrf03] and its batch-compatible implementation[^praos-vrf13] also use the curve edwards25519. Although signatures and VRFs serve different purposes, both therefore depend on the hardness of the discrete-logarithm problem on the same curve.
 
-> **Note:** The KES scheme used by Cardano follows the [MMM](https://eprint.iacr.org/2001/034) construction over Ed25519. So the above conclusion also holds for KES. [Leios](https://cips.cardano.org/cip/CIP-0164), in contrast, introduces BLS voting keys over the pairing-friendly curve **BLS12-381**, whose security rests on different hardness assumptions than edwards25519.
+> **Note:** The KES scheme used by Cardano follows the MMM[^mmm] construction over Ed25519. So the above conclusion also holds for KES. Leios[^cip-0164], in contrast, introduces BLS voting keys over the pairing-friendly curve **BLS12-381**, whose security rests on different hardness assumptions than edwards25519.
 
 These security estimates depend on the attacks known to us. Improvements in cryptanalysis could reduce the effective bits of security without changing the keys themselves. For example, a reduction from 128 to 100 bits would reduce the estimated attack work by a factor of $2^{28}$, or approximately 268 million. Improvements in hardware can separately reduce the time and financial cost of performing that work. A problem that is infeasible under one set of assumptions may therefore become feasible under another.
 
@@ -64,6 +64,16 @@ and at author/editor discretion. To use one, add it as an H2 below.
 Note: 'Open Questions' is a CPS-only section. Unresolved design questions in a
 CIP belong in the Rationale section, e.g. as an '### Open Questions' subsection.
 -->
+
+## References
+
+[^nist-sp800-57]: NIST, [SP 800-57 Part 1 Rev. 5: Recommendation for Key Management](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-57pt1r5.pdf).
+[^rfc8032]: [RFC 8032: Edwards-Curve Digital Signature Algorithm (EdDSA)](https://www.rfc-editor.org/rfc/rfc8032.html).
+[^safecurves]: [SafeCurves: Rho](https://safecurves.cr.yp.to/rho.html).
+[^praos-vrf03]: cardano-base, [Praos VRF implementation (`vrf03/prove.c`)](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf03/prove.c).
+[^praos-vrf13]: cardano-base, [batch-compatible Praos VRF implementation (`vrf13_batchcompat/prove.c`)](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf13_batchcompat/prove.c).
+[^mmm]: [MMM: Composition and Efficiency Tradeoffs for Forward-Secure Digital Signatures](https://eprint.iacr.org/2001/034).
+[^cip-0164]: [CIP-0164: Ouroboros Linear Leios](https://cips.cardano.org/cip/CIP-0164).
 
 ## Copyright
 <!-- The CIP must be explicitly licensed under acceptable copyright terms. Uncomment the license you wish to use (delete the other one) and ensure it matches the License field in the header.
