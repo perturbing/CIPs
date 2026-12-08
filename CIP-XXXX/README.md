@@ -79,6 +79,16 @@ Rotation also does not protect history. Historical public keys remain on-chain a
 >
 > **TODO:** Quantify this attack: for historical fork points, determine the minimum set of long-lived pools (unchanged cold and VRF keys) whose combined stake suffices to out-compete the honest chain under the Genesis density rule and, prospectively.
 
+### Pool key management
+
+Independently of the strength of the curve, the way pools manage their keys has shortcomings of its own:
+
+- **The cold key does everything.** It signs operational certificates, registrations, parameter updates, retirements and governance votes. A key that is meant to stay offline must therefore be brought into use for routine operations. CIP-0175[^cip-0175] addresses this for votes only.
+- **The cold key cannot be replaced.** The pool ID is the hash of the cold key, so an operator who suspects that the key is compromised, or who loses it, can only register a new pool and ask every delegator to move. For the same reason a pool cannot be handed over to another operator without handing over its secret key.
+- **The cold key cannot be a script.** Multi-signature, threshold or time-locked control of a pool, which is available for stake credentials, DReps and the constitutional committee, is not available for pools.
+
+This CIP addresses the first two, with the hot credential and the cold key chain. It does not address the third: the cold key signs the operational certificate carried in every block header, so it must remain an ordinary key (see [Why the cold key is not a script](#why-the-cold-key-is-not-a-script)).
+
 ## Specification
 <!-- The technical specification should describe the proposed improvement in sufficient technical detail. In particular, it should provide enough information that an implementation can be performed solely on the basis of the design in the CIP. This is necessary to facilitate multiple, interoperable implementations. This must include how the CIP should be versioned, if not covered under an optional Versioning main heading. If a proposal defines structure of on-chain data it must include a CDDL schema in its specification.-->
 
@@ -87,6 +97,10 @@ Rotation also does not protect history. Historical public keys remain on-chain a
 
 It must also explain how the proposal affects the backward compatibility of existing solutions when applicable. If the proposal responds to a CPS, the 'Rationale' section should explain how it addresses the CPS, and answer any questions that the CPS poses for potential solutions.
 -->
+
+### Why the cold key is not a script
+
+Every block header carries the operational certificate and the cold key's signature over it, and a header must be validated on its own, without the ledger state that transactions change. A script cold credential would have to travel in every header together with a verification key and a signature for each required signer. Even a native script, which cannot be bricked by future ledger features because it checks only signers and a validity interval, would make a 2-of-3 policy add about 290 bytes to every header, exceeding `maxBlockHeaderSize`, and would require consensus to evaluate scripts during header validation. A Plutus script additionally cannot be evaluated by consensus at all and could be bricked by a future feature its version cannot see. The cold key therefore remains a single Ed25519 key. Multi-party control of it is still possible off-chain, with threshold Ed25519 signing that produces an ordinary signature.
 
 ## Path to Active
 
@@ -123,6 +137,7 @@ CIP belong in the Rationale section, e.g. as an '### Open Questions' subsection.
 [^praos-vrf13]: cardano-base, [batch-compatible Praos VRF implementation (`vrf13_batchcompat/prove.c`)](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf13_batchcompat/prove.c).
 [^mmm]: [MMM: Composition and Efficiency Tradeoffs for Forward-Secure Digital Signatures](https://eprint.iacr.org/2001/034).
 [^cip-0164]: [CIP-0164: Ouroboros Linear Leios](https://cips.cardano.org/cip/CIP-0164).
+[^cip-0175]: [CIP-0175: Stake Pool Hot Credentials](https://github.com/cardano-foundation/CIPs/tree/master/CIP-0175).
 [^cardano-key-pairs]: Cardano Developer Portal, [Cardano key pairs](https://developers.cardano.org/docs/operate-a-stake-pool/basics/cardano-key-pairs/).
 [^shelley-genesis]: cardano-node, [mainnet Shelley genesis parameters](https://github.com/IntersectMBO/cardano-node/blob/master/configuration/cardano/mainnet-shelley-genesis.json).
 [^leios-committee]: Cardano Blueprint, [Leios key registration and committee selection](https://cardano-scaling.github.io/cardano-blueprint/consensus/leios-committee.html).
