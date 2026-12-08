@@ -273,6 +273,45 @@ The snapshot that becomes the leader-election stake distribution of epoch `E` re
 
 A VRF key is revealed in the first header the pool produces in its epoch and is useless after that epoch ends.
 
+### Per-epoch BLS keys
+
+The BLS key list replaces CIP-0164's `bls_key`. Key `vk_i` of the list is the pool's voting key for epoch `E_act + i` only. It is not published on-chain. The pool discloses it, with its proof of possession, in an off-chain reveal shortly before that epoch, so that it is public for about one epoch instead of for its whole registration.
+
+#### Committee
+
+The Leios committee is selected as in CIP-0164, from the snapshot taken at the start of the epoch before the one it serves. Only the rule that makes a seat keyed changes. For the committee of epoch `E`, a seat is **keyed** if its pool has a BLS key list with `0 ≤ E - E_act < N`, and keyless otherwise. The committee records the leaf hash `leaf(i)` for `i = E - E_act` instead of a key. CIP-0164's registration-age bound (`maxKeyAgeEpochs`) and its proof-of-possession check at registration no longer apply to the list: each key is bound to a single epoch, and its proof of possession is checked when it is revealed.
+
+#### Reveal
+
+```cddl
+bls_key_reveal =
+  [ pool_id              : pool_keyhash
+  , epoch                : epoch
+  , bls_pubkey           : bytes .size 96   ; compressed G2 point
+  , bls_possession_proof : bytes .size 48   ; compressed G1 point
+  ]
+```
+
+A reveal is valid if:
+
+1. the pool holds a keyed seat in the committee of `epoch`;
+2. `leaf(i)` computed from `bls_pubkey` equals the seat's recorded leaf hash, for `i = epoch - E_act`;
+3. `bls_possession_proof` verifies for `bls_pubkey`, as in CIP-0164.
+
+A reveal needs no signature. It is self-authenticating: the leaf hash admits only one key per epoch, and only its owner can produce the proof of possession. Nodes diffuse valid reveals to their peers and verify each one once. A reveal for epoch `E` can only be validated once the committee of `E` is known, at the start of epoch `E - 1`, so it is diffused from then on. A pool should reveal its key shortly before epoch `E` starts, which keeps the key public for about one epoch while giving it time to reach all nodes. This is guidance only: no validity rule depends on when a reveal arrives.
+
+A node that lacks a reveal cannot validate a certificate that depends on it. This risk is confined to the start of an epoch: a node forwards a vote only if it holds the seat's reveal, so once a seat has voted, its reveal is available wherever its vote is. Nodes keep the reveals of past epochs and serve them on request, so that a syncing node obtains them together with the blocks it validates, in the same way that a syncing Peras node obtains the certificates of the chain it catches up on[^cip-0140].
+
+#### Votes and certificates
+
+A node verifies a vote only once it holds a valid reveal for the vote's seat. Votes for seats whose key it does not hold are not forwarded, so a pool that has not revealed in time is, to its peers, a pool that does not vote.
+
+A certificate is verified as in CIP-0164, except that each seat marked in `signers` resolves to the key of that seat's valid reveal. A mark on a keyless seat still makes the certificate invalid. If a node does not hold the reveal for a marked keyed seat, the certificate is neither valid nor invalid yet: like an endorser block whose transactions the node has not received, the block cannot be validated until the node has fetched the missing reveal. A node forwards a block carrying a certificate only once it holds every reveal the certificate depends on, and serves those reveals to its peers. A block producer includes a signer only if it holds and serves that seat's reveal.
+
+The quorum threshold stays a fraction of the total active stake, as in CIP-0164. Stake whose key has not been revealed therefore counts as stake that did not vote: it raises the effective threshold for the others, but it never lowers it. The validity of a certificate thus does not depend on which reveals a node had received when, only on whether it can obtain them.
+
+Peras votes use the Leios voting key, so Peras votes and certificates follow the same rules and use the same reveals.
+
 ## Rationale: How does this CIP achieve its goals?
 <!-- The rationale fleshes out the specification by describing what motivated the design and what led to particular design decisions. It should describe alternate designs considered and related work. The rationale should provide evidence of consensus within the community and discuss significant objections or concerns raised during the discussion.
 
@@ -313,6 +352,16 @@ XMSS[^rfc8391] and LMS[^rfc8554] commit to many keys in the same way, except tha
 - **Same hashing discipline.** Like LMS, which hashes a tree identifier `I` and node number `q` into every node, this CIP hashes the pool ID, the key role and the position into every leaf. This prevents multi-target attacks, in which an attacker attacks the leaves of all pools at once. Without it, an attacker facing about a thousand pools, each with two lists of 32 leaves, would gain a factor of about `2^16` in a second-preimage search, a margin blake2b-256 can afford but need not give away.
 
 XMSS or LMS fits the cold key chain directly: every cold key signs exactly one action, which is the security model of a one-time signature.
+
+### Why BLS keys are revealed per epoch
+
+BLS voting keys are a larger target than any single pool key. A Leios certificate is checked against the aggregate of its signers' public keys, so forging certificates does not require recovering the keys of many pools: it is enough to recover the secret key of one aggregate public key, that of any set of seats that together hold at least the quorum threshold of stake. Under CIP-0164 the keys are public from their registration until they age out, about 21 epochs on mainnet, and an attacker has that long to solve this one discrete logarithm. With per-epoch keys revealed shortly before use, the aggregate is known for about one epoch, and recovering it gives authority over that epoch only.
+
+**Why the reveal is off-chain.** A Leios vote carries only the voter's seat index, and a certificate carries only a bitfield of signers and one aggregate signature, so a node needs the signers' keys from elsewhere. CIP-0164 takes them from the stake snapshot. A key recorded on-chain reaches the snapshot only at the next epoch boundary and is used one epoch later, so the key for epoch `E + 2` would have to be on-chain by the end of epoch `E`, and would be public for about three epochs. Recording keys in the ledger as they first appear would instead make certificate validation depend on ledger state within the epoch, the dependency this CIP avoids for headers. Carrying the key in every certificate would add 96 B per signer and give up the compactness that aggregation buys. An off-chain reveal avoids all three. The leaf hash, already in the snapshot, binds each seat to exactly one key per epoch, so a reveal needs no further authorization, and every node that holds it reaches the same verdict on every certificate. What a node may lack is the reveal itself. That is a question of data availability, of the same kind Leios already accepts for the transactions of an endorser block, which a node must also obtain before it can process the block. Peras similarly relies on votes and certificates diffused off-chain.
+
+**Proof of possession.** A rogue-key attack aggregates a key crafted from other pools' keys, such as `g^x · pk_victim⁻¹`, whose secret key the attacker does not know, so that a signature by the attacker alone verifies as one by the victim and the attacker together. CIP-0164 prevents this by verifying a proof of possession before a key can occupy a seat. A key list cannot carry proofs for the hidden keys it commits to, and proving possession of committed but hidden keys would need zero-knowledge proofs, which this CIP avoids. It does not need to: a key is aggregated only after it is revealed, and it is revealed together with its proof of possession, which every node checks. The commitment adds a second barrier. The key lists for epoch `E` are fixed in the snapshot taken at the start of epoch `E - 1`, before honest pools reveal their keys for `E`, so an attacker cannot choose a key relative to them. The proof of possession remains required, because a key could become public earlier by other means, for example when an operator reuses it, and because checking it costs only one proof per seat and epoch.
+
+**No deadline and a fixed quorum base.** Leios and Peras are optimistic: a seat that does not vote, for whatever reason, only costs liveness. This CIP treats an unrevealed key the same way. A deadline for reveals cannot be part of a validity rule, because nodes receive a reveal at different times and would disagree near the boundary. Excluding unrevealed stake from the quorum base would have the same problem, and would also let an attacker who delays honest reveals lower the stake needed for a certificate. Keeping the threshold a fraction of the total active stake makes a missing reveal at worst a missing vote.
 
 ### Rotation, recovery and transfer
 
@@ -366,6 +415,7 @@ CIP belong in the Rationale section, e.g. as an '### Open Questions' subsection.
 [^rfc8391]: [RFC 8391: XMSS: eXtended Merkle Signature Scheme](https://www.rfc-editor.org/rfc/rfc8391.html).
 [^rfc8554]: [RFC 8554: Leighton-Micali Hash-Based Signatures](https://www.rfc-editor.org/rfc/rfc8554.html).
 [^mmm]: [MMM: Composition and Efficiency Tradeoffs for Forward-Secure Digital Signatures](https://eprint.iacr.org/2001/034).
+[^cip-0140]: [CIP-0140: Ouroboros Peras - Faster Settlement](https://cips.cardano.org/cip/CIP-0140).
 [^cip-0164]: [CIP-0164: Ouroboros Linear Leios](https://cips.cardano.org/cip/CIP-0164).
 [^cip-0175]: [CIP-0175: Stake Pool Hot Credentials](https://github.com/cardano-foundation/CIPs/tree/master/CIP-0175).
 [^cardano-key-pairs]: Cardano Developer Portal, [Cardano key pairs](https://developers.cardano.org/docs/operate-a-stake-pool/basics/cardano-key-pairs/).
