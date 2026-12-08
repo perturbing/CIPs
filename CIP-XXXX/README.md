@@ -14,7 +14,12 @@ License: CC-BY-4.0
 
 ## Abstract
 <!-- A short (\~200 word) description of the proposed solution and the technical issue being addressed. -->
-This CIP examines how a potential weakening of elliptic-curve cryptography could affect Cardano’s security and outlines a possible path to hardening the network. The work attempts to not introduce novel PQC cryptograpy as these primitives are not battle-tested, have implementation risk and loads of unknown engineering overhead due large signatures.
+This CIP examines how a potential weakening of elliptic-curve cryptography could affect Cardano’s security and outlines a possible path to hardening the network. The work attempts to not introduce novel PQC cryptography as these primitives are not battle-tested, have implementation risk and loads of unknown engineering overhead due to large signatures. Moreover, some functionality that Cardano consensus relies on, such as VRFs and key-evolving signatures (KES), does not yet have efficient, well-established post-quantum versions.
+
+> [!IMPORTANT]
+> **This CIP does not make Cardano secure against a quantum adversary.** An adversary able to run Shor's algorithm breaks every elliptic-curve key the moment it is revealed, and all keys in this CIP are eventually revealed. The CIP only shortens and delays the exposure of keys, which raises the cost for a classical adversary that weakens elliptic-curve cryptography. It offers no protection for history already on chain. See [Quantum adversaries](#quantum-adversaries).
+
+The same changes also improve the public key infrastructure of stake pools. A pool's cold key can be rotated without changing the pool ID, which makes a pool recoverable after a suspected compromise and transferable to another operator. Day-to-day ledger actions move from the cold key to a hot credential, extending CIP-0175, which can be a key or a script.
 
 ## Motivation: Why is this CIP necessary?
 
