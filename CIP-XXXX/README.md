@@ -312,6 +312,17 @@ The quorum threshold stays a fraction of the total active stake, as in CIP-0164.
 
 Peras votes use the Leios voting key, so Peras votes and certificates follow the same rules and use the same reveals.
 
+### Size impact
+
+| Structure | Change |
+| --- | --- |
+| Block header | `pool_id` (28 B), `next_cold_key_hash` (28 B), `hot_credential` (28 B hash, or `nil`): at most about 92 B more per header, including CBOR overhead. |
+| Pool registration | VRF key list (about 1.1 KB) replaces the VRF key hash (32 B). BLS key list (about 1.1 KB) replaces the BLS key and proof of possession (144 B). Registered once per `N` epochs. |
+| Ledger state | Up to about 2.2 KB per pool for the two key lists. The stake snapshot and the leader-election distribution record one 32 B leaf hash per pool and role, as today. |
+| BLS reveal (off-chain) | About 185 B per keyed seat and epoch: `pool_id` (28 B), epoch, key (96 B), proof of possession (48 B). Each node verifies one proof of possession per keyed seat and epoch. |
+
+A Conway header encodes to about 860 B, most of it the 448 B KES signature, and the Dijkstra header adds up to about 45 B. With this CIP a header grows to about 1,000 B, below the 1,100 B `maxBlockHeaderSize` used on mainnet, so the parameter need not change. Any network-layer limit derived from the header size, such as the reply-size bound of the Leios notification protocol, must still be checked against the new size.
+
 ## Rationale: How does this CIP achieve its goals?
 <!-- The rationale fleshes out the specification by describing what motivated the design and what led to particular design decisions. It should describe alternate designs considered and related work. The rationale should provide evidence of consensus within the community and discuss significant objections or concerns raised during the discussion.
 
@@ -379,6 +390,47 @@ KES already reveals a fresh Ed25519 key for each 36-hour period. The remaining e
 
 A Plutus script credential can enforce rotation without ledger support: the script stores the hash of the currently authorized key in its datum and requires every spend to appoint the next one. Using such a script as the pool hot credential bounds the exposure of the hot key in the same way the cold key chain does. The same pattern applies to other long-lived credentials, such as DRep, constitutional committee and stake credentials. Those are out of scope for this CIP.
 
+### Backward compatibility
+
+- The pool ID is unchanged, so delegation, rewards and every reference to a pool keep working.
+- Existing pools keep their cold key until they rotate, and legacy cold-key witnesses remain valid until then.
+- The header, OCert and pool parameters change, so this CIP requires a hard fork.
+- The BLS key list replaces CIP-0164's `bls_key`, and certificate verification resolves keys from reveals rather than from the snapshot. This CIP therefore amends CIP-0164 and must be enacted with it or after it.
+- This CIP builds on CIP-0175 and amends it only for pools that have rotated their cold key: they can no longer use CIP-0175's certificate or cast `Cold` votes (votes witnessed by the cold key), because their cold key no longer witnesses transactions. They keep voting through their hot credential, as CIP-0175 `Hot` votes. For pools that never rotate, CIP-0175 applies unchanged.
+
+### Quantum adversaries
+
+This CIP is **not** quantum secure, and does not claim to be. A quantum computer running Shor's algorithm recovers any elliptic-curve secret key from its public key. What this CIP changes is how long each public key is both public and useful. Against a quantum adversary it therefore only *delays* attacks: it protects consensus as long as recovering a key takes longer than that key's exposure window, and gives no protection once recovery is faster.
+
+The hash functions are affected far less. Grover's algorithm reduces a preimage search over an `n`-bit hash from about `2^n` to about `2^(n/2)` evaluations, so on paper blake2b-224 key hashes keep about 112 bits and blake2b-256 leaf hashes about 128 bits. These figures are a lower bound on the cost of an attack, not an estimate of it. Grover's algorithm is one long serial computation: splitting it across `k` quantum computers shortens each run by only a factor of `√k`, so the total work grows with the parallelism needed to finish in reasonable time. Under realistic limits on circuit depth, a Grover search costs far more than `2^(n/2)`, which is why NIST places AES-128 in its lowest post-quantum security category and why symmetric keys and hashes of this size need not be doubled[^128-bits]. Keys that are still hidden behind a hash (the next cold key, future VRF and BLS leaves) therefore remain safe against any quantum adversary until they are revealed, and public keys cannot be collected now to be broken later.
+
+| Key | Public and useful for | What a recovered key gives | Assessment |
+| --- | --- | --- | --- |
+| **BLS (Leios/Peras)** | About one epoch (5 days) | Forged Leios and Peras certificates. It suffices to recover the secret key of one aggregate public key of seats holding at least the quorum threshold, so one quantum computation per epoch. Forged Peras certificates break fast settlement. | Weakest point. |
+| **Hot credential** | Unbounded, unless rotated | Re-registration of the pool's VRF and BLS key lists: two epochs later the attacker votes with the pool's stake and blocks its block production, until the cold key chain replaces the hot credential. | Weak if long-lived. A script credential can enforce rotation (see [Rotating script credentials](#rotating-script-credentials)), and because it can be a Plutus script, it can in principle verify a post-quantum signature, such as a hash-based one, without any change to the ledger. |
+| **VRF** | Up to one epoch | The pool's leader schedule, enabling targeted denial of service, and its VRF proofs. Producing blocks also requires the KES key. | Medium. |
+| **KES leaf** | About 36 to 72 hours: Sum KES signatures carry both bottom-level Ed25519 keys, so the next period's key is public one period early | Forged headers in that period; together with the VRF key, competing blocks for the pool. | Medium. One recovery per pool. |
+| **Cold key** | From the appearance of the rotation until it is settled: seconds in the mempool on the transaction path, until the block is sufficiently buried on the header path | A race against the rotation: front-running the transaction, or a fork carrying a competing rotation, which also needs the pool's VRF and KES keys. | Fairly strong. Requires a very fast recovery. |
+| **History** | Forever | Long-range forks with recovered historical keys, limited only by the Genesis density rule. | No protection (see [Limitations](#limitations)). |
+
+Against a quantum adversary that needs weeks per key, this CIP keeps consensus secure, which the current design does not: today's cold and VRF keys are public for years. Against one that needs hours to days per key, BLS keys fall first, followed by KES and VRF keys pool by pool. Against one that needs minutes, only keys still hidden behind a hash survive. Closing these gaps requires post-quantum primitives for aggregation, VRF and KES, and protecting history requires post-quantum signatures on the chain itself, for example hash-based one-time cold keys and stake-signed post-quantum checkpoints. Both are out of scope for this CIP.
+
+### Limitations
+
+- Historical keys remain on-chain. A recovered past cold key can still sign an alternative OCert on a fork from before it was consumed. This CIP does not address long-range attacks.
+- **Peras is affected far more than Leios.** Both use the same BLS keys, and a key remains public after its epoch ends, so an attacker has unlimited time to recover the keys of past epochs. A Leios certificate only endorses the transactions of an endorser block and carries no weight in chain selection, so a forged past Leios certificate helps only on a fork that already wins chain selection by other means. A Peras certificate, in contrast, boosts the weight of the chain that contains its block[^cip-0140]. An attacker who recovers the secret key of one aggregate public key of a quorum in a past epoch can forge certificates for every round of that epoch, boost the blocks of a fork of their own, built for example from the blocks of their own pools, and make it heavier than the honest chain. Online nodes are protected by not rolling back more than `k` blocks, but syncing nodes cannot tell whether a certificate existed at the time it claims. Peras therefore assumes that certificates cannot be forged retroactively, at any point in the future. Per-epoch keys cannot provide this: they bound how long a key is useful going forward, not how long it remains useful for rewriting history. Under weakened elliptic-curve assumptions, this CIP cannot make Peras secure. That would require certificates that remain unforgeable after their epoch, or checkpoints that syncing nodes trust.
+- The hot credential is as long-lived as the operator chooses to make it.
+- A pool that never rotates gains no protection.
+
+### Open questions
+
+- **Equivocation by the same cold key.** If `c_n` signs both an OCert and a rotation certificate with the same sequence number but different contents, consensus and the ledger can temporarily disagree. A deterministic rule is needed; one option is that the transaction path prevails when both reach the same counter.
+- **Rotation by transaction of a pool that produces blocks.** After a rotation by transaction in epoch `e`, the ledger's `counter` is one ahead of consensus until epoch `e + 2`. During that time no OCert satisfies both: consensus requires a signature by the consumed key, and the ledger rejects the pool's active OCert because its counter is no longer current. A pool that rotates by transaction can therefore not produce valid blocks for up to two epochs, and a header signed by an attacker who recovered the consumed key passes header validation and is only rejected when its body is applied. Either the ledger must keep accepting OCerts against the state that consensus will adopt, or rotations by transaction must be restricted.
+- **Ledger copy of the OCert counter at the hard fork.** The ledger has no OCert counters today; since Babbage they live only in the Praos chain-dependent state, which the ledger's era translation cannot read. The ledger copy must be initialized some other way, for example from the first OCert of each pool that the ledger processes.
+- **Binding the OCert to the pool.** The OCert signature does not cover `pool_id`; the header binds it only through the KES signature. If two pools appoint the same next cold key, an OCert signed for one can be presented for the other. Including `pool_id` in the signed OCert body would rule this out.
+- **Reveal diffusion.** Whether reveals travel in a new mini-protocol or in an extension of the Leios vote diffusion, and whether a vote should carry its seat's reveal the first time the seat votes in an epoch, is open.
+- **Long-range attacks.** Quantify the stake held by pools with unchanged cold and VRF keys (see the TODO in the Motivation).
+
 ## Path to Active
 
 ### Acceptance Criteria
@@ -422,6 +474,7 @@ CIP belong in the Rationale section, e.g. as an '### Open Questions' subsection.
 [^shelley-genesis]: cardano-node, [mainnet Shelley genesis parameters](https://github.com/IntersectMBO/cardano-node/blob/master/configuration/cardano/mainnet-shelley-genesis.json).
 [^leios-committee]: Cardano Blueprint, [Leios key registration and committee selection](https://cardano-scaling.github.io/cardano-blueprint/consensus/leios-committee.html).
 [^ouroboros-genesis]: [Ouroboros Genesis: Composable Proof-of-Stake Blockchains with Dynamic Availability](https://eprint.iacr.org/2018/378).
+[^128-bits]: Filippo Valsorda, [Quantum Computers Are Not a Threat to 128-bit Symmetric Keys](https://words.filippo.io/128-bits/).
 
 ## Copyright
 <!-- The CIP must be explicitly licensed under acceptable copyright terms. Uncomment the license you wish to use (delete the other one) and ensure it matches the License field in the header.
