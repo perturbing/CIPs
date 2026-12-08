@@ -218,6 +218,61 @@ For a key hash credential, the corresponding vkey witness is required. For a scr
 
 > **Note:** The hot credential is long-lived unless it is replaced. Its exposure is bounded by appointing a fresh credential with every OCert, or by using a script credential that enforces rotation (see [Rationale](#rotating-script-credentials)).
 
+### Per-epoch keys
+
+#### Key lists
+
+VRF and BLS keys are committed in the same way. A pool commits to `N` keys `vk_0, …, vk_{N-1}` by registering their hashes, computed with blake2b-256:
+
+```text
+leaf(i) = blake2b-256( role || pool_id || u32(i) || vk_i )
+```
+
+Here `role` is one byte, `0x00` for VRF keys and `0x01` for BLS keys, `pool_id` is the 28-byte pool ID and `u32(i)` is the position as a 4-byte big-endian integer.
+
+```cddl
+key_list = [32*32 hash32]   ; leaf(0) … leaf(N - 1), N = 32
+```
+
+Key `vk_i` is valid only for epoch `E_act + i`. A pool has no valid key for epochs outside `[E_act, E_act + N)`. A key is checked by recomputing its leaf hash for the position derived from the epoch and comparing it with the registered one, so no index or proof travels with the key.
+
+Binding a position to a single key rests on the preimage and collision resistance of blake2b-256 alone. The role, pool ID and position are not needed for that. They make every leaf hash of every pool a distinct target, so an attacker who tries to find another key for someone else's leaf must attack that single hash, and gains nothing from attacking the leaves of all pools at once (see [Rationale](#comparison-with-xmss-and-lms)). The role also keeps a VRF key from being accepted as a BLS key and vice versa.
+
+#### Pool parameters
+
+```diff
+ pool_params =
+   (   operator       : pool_keyhash
+-  ,   vrf_keyhash    : vrf_keyhash
++  ,   vrf_keys       : key_list
+-  , ? bls_key        : bls_key/ nil
++  , ? bls_keys       : key_list/ nil
+   ,   pledge         : coin
+   ,   cost           : coin
+   ,   margin         : unit_interval
+   ,   reward_account : reward_account
+   ,   pool_owners    : set<addr_keyhash>
+   ,   relays         : [* relay]
+   ,   pool_metadata  : pool_metadata / nil
+   )
+```
+
+The ledger stores an activation epoch `E_act` for each key list, separately for the VRF and the BLS list. When a registration or update in epoch `e` sets a list different from the pool's current one, the new list's activation epoch is `E_act = e + 2`. A new registration takes effect immediately and an update is staged as future pool parameters; in the Dijkstra era both reach the stake snapshot taken at the end of epoch `e`, because the epoch boundary adopts staged parameters before it takes the snapshot, and that snapshot becomes the leader-election distribution and Leios committee of epoch `e + 2`. (Up to Conway the snapshot was taken before staged parameters were adopted, which delayed an update to `e + 3`.) An update that keeps the same list keeps its activation epoch, so resubmitting a list never makes already revealed keys valid again. The old list remains in effect until the new one activates.
+
+The two-epoch delay is the one that applies to VRF keys today, and it serves the same purpose: a list, and with it every key it commits to, is fixed before the epoch nonces it will be used with are known, so it cannot be ground against them. The individual keys add nothing to this; they only select which committed key is used in which epoch.
+
+An operator must submit a new list no later than epoch `E_act + N - 2` to avoid a gap.
+
+A re-registration that changes only `vrf_keys`, `bls_keys` or both is authorized by the hot credential alone and does not require the pool owners' signatures. This extends the Dijkstra exemption for re-registrations that change only the BLS key: like the BLS key, the key lists are operational keys, and the owners' consent covers the pledge and the other economic parameters, which such a re-registration leaves unchanged.
+
+Operators must use a fresh key at every position of every list. The ledger no longer checks that VRF and BLS keys are unique across pools, as it does today, because it only sees leaf hashes, which include the pool ID and therefore differ between pools even for the same key. It does not need to: a pool can commit to another pool's key only if it knows that key before its own list is fixed, at least one epoch before the key is used, and a fresh key is not public until it is used. A key that is reused, by its owner, across positions or lists is no longer protected by this argument. Freshness is therefore the operator's responsibility and is not checked by the protocol. Checking it would require every node to keep every key ever revealed and compare each new reveal or header against them, a store that grows without bound. The ledger's existing maps of registered VRF and BLS key hashes, which serve today's uniqueness checks, are dropped.
+
+#### VRF
+
+The snapshot that becomes the leader-election stake distribution of epoch `E` records, per pool, the leaf hash `leaf(i)` of its VRF key list for `i = E - E_act`, in place of today's VRF key hash and of the same size. A pool whose list does not cover `E` has no leaf hash recorded and cannot lead in `E`. Header validation recomputes `leaf(i)` from `vrf_vkey` and the header's `pool_id` and compares it with the recorded one, just as it compares the hash of `vrf_vkey` today. The VRF proof is then checked against `vrf_vkey` as today. A header can thus still be validated on its own against the forecast ledger view, without state from earlier headers.
+
+A VRF key is revealed in the first header the pool produces in its epoch and is useless after that epoch ends.
+
 ## Rationale: How does this CIP achieve its goals?
 <!-- The rationale fleshes out the specification by describing what motivated the design and what led to particular design decisions. It should describe alternate designs considered and related work. The rationale should provide evidence of consensus within the community and discuss significant objections or concerns raised during the discussion.
 
@@ -241,6 +296,23 @@ Header validation must not depend on state that transactions change within an ep
 ### Why the cold key is not a script
 
 Every block header carries the operational certificate and the cold key's signature over it, and a header must be validated on its own, without the ledger state that transactions change. A script cold credential would have to travel in every header together with a verification key and a signature for each required signer. Even a native script, which cannot be bricked by future ledger features because it checks only signers and a validity interval, would make a 2-of-3 policy add about 290 bytes to every header, exceeding `maxBlockHeaderSize`, and would require consensus to evaluate scripts during header validation. A Plutus script additionally cannot be evaluated by consensus at all and could be bricked by a future feature its version cannot see. The cold key therefore remains a single Ed25519 key. Multi-party control of it is still possible off-chain, with threshold Ed25519 signing that produces an ordinary signature.
+
+### Per-epoch VRF keys instead of re-registration
+
+VRF keys only matter per epoch, because the leader-election stake distribution is fixed per epoch. Binding each key to one epoch bounds its exposure to that epoch. The key list lets the operator commit to many epochs in one registration rather than re-registering every epoch. Its length `N` is a trade-off between registration frequency and registration size: `N = 32` gives 32 epochs (160 days), comparable to the KES and Leios rotation cadence, for about 1.1 KB per list. The keys are committed before the epoch nonces they will be used with are known, so per-epoch VRF keys give no additional grinding opportunity.
+
+**Why a list instead of a Merkle root.** A Merkle root over the same keys, as MMM uses for KES[^mmm], would shrink the registration to 32 B, but every use of a key would then carry its authentication path: `log2(N)` hashes, 160 B for `N = 32`, in every header and every reveal. Headers must remain verifiable on their own, against the forecast ledger view only, because nodes validate headers on competing forks and ahead of their bodies, so the path cannot be sent once per epoch and remembered. Registering the leaf hashes instead moves this cost from every header to one registration per `N` epochs, and keeps the header below the current `maxBlockHeaderSize`. The ledger view still carries one hash per pool, as today.
+
+#### Comparison with XMSS and LMS
+
+XMSS[^rfc8391] and LMS[^rfc8554] commit to many keys in the same way, except that they publish only the root of a Merkle tree over the leaf hashes, and each use reveals one leaf key with its authentication path. This CIP publishes the leaf hashes themselves (see above). It differs in four further ways:
+
+- **Leaf keys.** XMSS and LMS use one-time hash-based signature keys (WOTS+ and LM-OTS). A VRF requires a unique and pseudorandom output, and Leios requires aggregation; hash-based one-time signatures provide neither. The leaves are therefore EC keys, each used for every VRF evaluation or vote in its epoch.
+- **Security goal.** XMSS and LMS are post-quantum signature schemes whose security rests on the hash function alone. Here each leaf is only as strong as its curve, and the list only bounds its exposure: a revealed leaf that is broken can be used until its epoch ends. This is the counterpart of MMM's goal. MMM protects past periods against a later compromise of the secret signing state, by erasing old secrets; these key lists protect future epochs against cryptanalysis of public keys, by not publishing their keys before their epoch.
+- **No signer state.** In XMSS and LMS the signer chooses the leaf, carries its index in the signature and must never reuse it, so losing or restoring the signer's counter is catastrophic. Here the verifier derives the leaf from the epoch, and using a leaf key many times within its epoch is intended. The only remaining requirement is to put a fresh key at every position of every list.
+- **Same hashing discipline.** Like LMS, which hashes a tree identifier `I` and node number `q` into every node, this CIP hashes the pool ID, the key role and the position into every leaf. This prevents multi-target attacks, in which an attacker attacks the leaves of all pools at once. Without it, an attacker facing about a thousand pools, each with two lists of 32 leaves, would gain a factor of about `2^16` in a second-preimage search, a margin blake2b-256 can afford but need not give away.
+
+XMSS or LMS fits the cold key chain directly: every cold key signs exactly one action, which is the security model of a one-time signature.
 
 ### Rotation, recovery and transfer
 
@@ -291,6 +363,8 @@ CIP belong in the Rationale section, e.g. as an '### Open Questions' subsection.
 [^safecurves]: [SafeCurves: Rho](https://safecurves.cr.yp.to/rho.html).
 [^praos-vrf03]: cardano-base, [Praos VRF implementation (`vrf03/prove.c`)](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf03/prove.c).
 [^praos-vrf13]: cardano-base, [batch-compatible Praos VRF implementation (`vrf13_batchcompat/prove.c`)](https://github.com/IntersectMBO/cardano-base/blob/master/cardano-crypto-praos/cbits/vrf13_batchcompat/prove.c).
+[^rfc8391]: [RFC 8391: XMSS: eXtended Merkle Signature Scheme](https://www.rfc-editor.org/rfc/rfc8391.html).
+[^rfc8554]: [RFC 8554: Leighton-Micali Hash-Based Signatures](https://www.rfc-editor.org/rfc/rfc8554.html).
 [^mmm]: [MMM: Composition and Efficiency Tradeoffs for Forward-Secure Digital Signatures](https://eprint.iacr.org/2001/034).
 [^cip-0164]: [CIP-0164: Ouroboros Linear Leios](https://cips.cardano.org/cip/CIP-0164).
 [^cip-0175]: [CIP-0175: Stake Pool Hot Credentials](https://github.com/cardano-foundation/CIPs/tree/master/CIP-0175).
