@@ -97,15 +97,166 @@ This CIP addresses the first two, with the hot credential and the cold key chain
 ## Specification
 <!-- The technical specification should describe the proposed improvement in sufficient technical detail. In particular, it should provide enough information that an implementation can be performed solely on the basis of the design in the CIP. This is necessary to facilitate multiple, interoperable implementations. This must include how the CIP should be versioned, if not covered under an optional Versioning main heading. If a proposal defines structure of on-chain data it must include a CDDL schema in its specification.-->
 
+This CIP changes how the keys of a stake pool are authorized so that elliptic-curve public keys stay exposed only briefly, if at all, while they still carry authority. In doing so it gives pools a public key infrastructure in which the cold key can be rotated and the pool transferred, and in which ledger actions are authorized by a credential that can be a script (see [Pool key management](#pool-key-management)):
+
+1. The **cold key** becomes a chain of one-time keys. Every action of a cold key appoints the hash of the key allowed to perform the next action. The pool ID remains the hash of the first cold key at registration.
+2. A **pool hot credential**, appointed by the cold key, authorizes all ledger actions of the pool. This extends the hot credential that CIP-0175[^cip-0175] introduces for SPO votes. The cold key itself only appoints operational credentials.
+3. **KES** is unchanged.
+4. The **VRF key** is replaced by a list of key hashes, one per epoch. Each key is revealed only in the headers of the epoch it is valid for.
+5. The **BLS voting key** of CIP-0164[^cip-0164] is replaced by a list of key hashes, one per epoch. Each key is revealed off-chain, together with its proof of possession, shortly before the epoch it is valid for.
+
+### Terminology
+
+- **Pool ID**: the blake2b-224 hash of the cold verification key used to register the pool (`c_0`). The pool ID never changes.
+- **Cold key chain**: the sequence of cold keys `c_0, c_1, …` of a pool. Key `c_{n+1}` is appointed by its hash in an action signed by `c_n`.
+- **Cold key action**: an operational certificate (OCert) carried in a block header, or a cold key rotation certificate carried in a transaction (see [Rotation via a transaction](#rotation-via-a-transaction)).
+- **Hot credential**: a `credential` (key hash or script hash) appointed by the cold key chain to authorize the pool's ledger actions.
+- **Activation epoch** `E_act`: the first epoch whose leader-election stake distribution, and Leios committee, is taken from a snapshot containing a given VRF or BLS key list (see [Pool parameters](#pool-parameters)).
+- **Key list**: the hashes of `N` per-epoch keys that a pool registers for one key role (VRF or BLS). `N = 32` is a protocol constant.
+- **Reveal**: an off-chain message that discloses a pool's BLS key for one epoch, with its proof of possession (see [Per-epoch BLS keys](#per-epoch-bls-keys)).
+
+### Cold key chain
+
+#### State
+
+Consensus (chain-dependent state, next to the OCert counters that Praos keeps today) and the ledger each store, per pool:
+
+| Field | Meaning |
+| --- | --- |
+| `counter` | Sequence number of the active OCert (the existing OCert counter). |
+| `activeOCert` | Hash of the body of the active OCert. |
+| `nextColdKeyHash` | Hash of the only cold key that may perform the next cold key action. |
+
+Praos keeps its OCert counters keyed by the hash of `issuer_vkey`, which today equals the pool ID. Under this CIP the consensus state is keyed by `pool_id` instead.
+
+When the hard fork is enacted, every registered pool is initialized with its current OCert counter and `nextColdKeyHash = poolId`, and `activeOCert` is left empty. A pool registered after the hard fork starts with `counter = 0` and `nextColdKeyHash = poolId`. Until its first rotation, a pool's cold key is therefore its original cold key, as it is today.
+
+#### Rotation via the operational certificate
+
+The operational certificate gains two fields covered by the cold-key signature `sigma`, and the header body carries the pool ID explicitly, because after a rotation the pool ID can no longer be derived from `issuer_vkey`. All CDDL diffs in this CIP are against the Dijkstra era CDDL of `cardano-ledger`, which already contains the CIP-0164 changes:
+
+```diff
+ header_body =
+   [ block_number                   : block_number
+   , slot                           : slot
+   , prev_hash                      : hash32/ nil
++  , pool_id                        : pool_keyhash
+   , issuer_vkey                    : vkey
+   , vrf_vkey                       : vrf_vkey
+   , vrf_result                     : vrf_cert
+   , block_body_size                : uint .size 4
+   , block_body_hash                : hash32                           ; merkle triple root
+   , operational_cert
+   , header_version_info
+   , block_body_contains_leios_cert : bool
+   , eb_references_announcement     : eb_references_announcement/ nil
+   ]
+
+ operational_cert =
+   [ hot_vkey           : kes_vkey
+   , sequence_number    : sequence_number
+   , kes_period         : kes_period
++  , next_cold_key_hash : addr_keyhash
++  , hot_credential     : credential/ nil
+   , sigma              : signature
+   ]
+```
+
+Let `m` be the stored `counter` and `n` the `sequence_number` of the header's OCert. In addition to the existing KES and signature checks, a header is valid only if one of the following holds:
+
+1. **Reuse**: `n = m`, the hash of the OCert body equals `activeOCert`, and `hash(issuer_vkey)` is the key that signed it. The state is unchanged.
+2. **Rotation**: `n = m + 1` and `hash(issuer_vkey) = nextColdKeyHash`. The state becomes `counter := n`, `activeOCert := hash(OCert body)` and `nextColdKeyHash := next_cold_key_hash`.
+
+Every new OCert is therefore a rotation. Today an operator can sign a new OCert for the same counter; under this CIP a new KES key always requires a counter increment and a signature by the appointed next cold key. An operator who does not want to rotate the cold key appoints the same key again (`next_cold_key_hash = hash(issuer_vkey)`).
+
+After the first block carrying an OCert signed by `c_n` is adopted, `c_n` can no longer authorize any new OCert. It can only be reused through the exact OCert it already signed. The public key `c_n` stays visible in headers for the lifetime of that OCert, but recovering it gives no authority beyond that OCert.
+
+The ledger also processes the OCert when it applies a block, using the same rules against its own copy of the state. The header's cold key action is applied **before** the transactions of the block body, so a block can rotate the hot credential and contain transactions authorized by the new one. Block production is counted per `pool_id` rather than per `hash(issuer_vkey)`.
+
+#### Rotation via a transaction
+
+A pool that produces no blocks must still be able to rotate. A new certificate performs the same cold key action in a transaction:
+
+```cddl
+cold_key_rotation_cert =
+  ( 19
+  , pool_id            : pool_keyhash
+  , sequence_number    : sequence_number
+  , next_cold_key_hash : addr_keyhash
+  , hot_credential     : credential/ nil
+  )
+```
+
+Validation, against the ledger's copy of the state:
+
+1. `pool_id` is a registered pool.
+2. `sequence_number = counter + 1`.
+3. The transaction carries a vkey witness whose key hash equals `nextColdKeyHash`.
+
+The ledger applies the certificate immediately: `counter := sequence_number`, `nextColdKeyHash := next_cold_key_hash`, and the hot credential is updated (see [Hot credential](#hot-credential)). Multiple certificates for the same pool in one transaction are processed in order, each requiring a witness by the key appointed by the previous one.
+
+Certificate tags 0 to 4 and 7 to 18 are in use; 5 and 6 belonged to the retired genesis delegation and MIR certificates and are not reused. This CIP takes the first free tag, 19.
+
+Consensus cannot depend on transaction state when it validates headers ahead of their bodies: headers are validated against the chain-dependent state and a ledger view forecast at most `3k/f` slots ahead, whose stake distribution comes from the stake snapshot. A rotation by transaction therefore reaches the chain-dependent state with the same delay as other pool parameters: the stake snapshot taken at the end of epoch `e` records the ledger's `counter` and `nextColdKeyHash`, and when that snapshot becomes the leader-election distribution at the start of epoch `e + 2`, consensus adopts them if the ledger's `counter` is higher than its own. Until then consensus still accepts an OCert signed by the key the ledger has already consumed. See [Open questions](#open-questions) for the case of two different actions signed by the same cold key.
+
+#### Legacy cold-key witnesses
+
+Today the cold key directly witnesses pool registrations, pool retirements and SPO votes, and under CIP-0175[^cip-0175] also the assignment of a hot credential. Such witnesses remain valid only while `nextColdKeyHash = poolId`, that is, while the pool has not rotated away from its original cold key. Once a pool rotates, the hot credential is the only way to authorize its ledger actions. This keeps existing pools and tooling working until an operator opts in, and makes opting in irreversible.
+
+### Hot credential
+
+This CIP builds on CIP-0175[^cip-0175], which lets a pool's cold key authorize a hot credential for SPO votes. CIP-0175 is motivated by operations: day-to-day voting without bringing the cold key online. Here the hot credential has a further role: it is what lets a cold key act once and never appear on-chain again. This CIP keeps CIP-0175's ledger state (`poolGovHotCreds : Map PoolId Credential`), its SPO voter representation (`StakePoolVoter poolId (Just hotCred)` for a hot vote), its tracking of each vote's source (`Cold` or `Hot`), and its rule that a change of hot credential removes the pool's `Hot` votes on governance actions that can still be ratified. It extends CIP-0175 in three ways:
+
+1. **Appointment.** A cold key action (header or transaction) sets the pool's entry to its `hot_credential`, or removes it when `hot_credential` is `nil`. CIP-0175's `AssignStakePoolHotCredential` certificate is witnessed by the cold key, so it is a legacy cold-key witness and remains available only until the pool's first rotation.
+2. **Scope.** The hot credential authorizes all ledger actions of the pool, not only votes:
+   - pool re-registration (parameter updates, including the VRF and BLS key lists);
+   - pool retirement;
+   - SPO governance votes, as in CIP-0175.
+3. **Cold votes.** CIP-0175 lets a `Cold` vote override a `Hot` one. After a rotation the cold key can no longer witness a transaction, so a rotated pool votes only through its hot credential. `Cold` votes recorded before the rotation are unaffected.
+
+For a key hash credential, the corresponding vkey witness is required. For a script hash credential, the script must be satisfied, using the existing `Certifying` and `Voting` script purposes. A script hot credential cannot lock a pool out of its ledger actions, for example when a future ledger feature is not visible to the script's Plutus version: the cold key chain can always replace it.
+
+> **Note:** The hot credential is long-lived unless it is replaced. Its exposure is bounded by appointing a fresh credential with every OCert, or by using a script credential that enforces rotation (see [Rationale](#rotating-script-credentials)).
+
 ## Rationale: How does this CIP achieve its goals?
 <!-- The rationale fleshes out the specification by describing what motivated the design and what led to particular design decisions. It should describe alternate designs considered and related work. The rationale should provide evidence of consensus within the community and discuss significant objections or concerns raised during the discussion.
 
 It must also explain how the proposal affects the backward compatibility of existing solutions when applicable. If the proposal responds to a CPS, the 'Rationale' section should explain how it addresses the CPS, and answer any questions that the CPS poses for potential solutions.
 -->
 
+### Hiding the next key
+
+Appointing the *hash* of the next key keeps its public key unpublished until it is used. Once used, the key loses its authority. Under weakened elliptic-curve assumptions, an attacker must recover a key within the short interval between its publication and the adoption of the action that consumes it, instead of having years.
+
+### Why rotate through the OCert
+
+Operators can rotate KES today without anyone else including a transaction: the new OCert travels in their own block header. This CIP keeps that property by making the OCert itself the cold key action, so a pool's cold key chain cannot be censored.
+
+Header validation must not depend on state that transactions change within an epoch, because headers are validated ahead of their bodies using the chain-dependent state and a forecast of the ledger view, at most `3k/f` slots ahead. The ledger view's stake distribution, which carries each pool's VRF key hash, comes from the stake snapshot and only changes at epoch boundaries. The opposite direction is unproblematic: the ledger already reads the issuer from the header when it applies a block, to count blocks made. This is why:
+
+- OCerts take effect immediately in both consensus and the ledger;
+- rotations by transaction take effect in the ledger immediately but reach consensus only through the stake distribution snapshot;
+- the ledger actions of a pool are authorized by a hot credential, so the cold key needs no further on-chain role.
+
 ### Why the cold key is not a script
 
 Every block header carries the operational certificate and the cold key's signature over it, and a header must be validated on its own, without the ledger state that transactions change. A script cold credential would have to travel in every header together with a verification key and a signature for each required signer. Even a native script, which cannot be bricked by future ledger features because it checks only signers and a validity interval, would make a 2-of-3 policy add about 290 bytes to every header, exceeding `maxBlockHeaderSize`, and would require consensus to evaluate scripts during header validation. A Plutus script additionally cannot be evaluated by consensus at all and could be bricked by a future feature its version cannot see. The cold key therefore remains a single Ed25519 key. Multi-party control of it is still possible off-chain, with threshold Ed25519 signing that produces an ordinary signature.
+
+### Rotation, recovery and transfer
+
+Because the pool ID no longer depends on the current cold key, a cold key action can hand control of a pool to any key, including one held by someone else. This gives pools three capabilities they lack today:
+
+- **Recovery.** An operator who suspects that the current cold key is compromised appoints a new one, together with a new hot credential, and keeps the pool ID, its delegations and its history.
+- **Transfer.** An operator hands a pool over by appointing, as the next cold key and hot credential, keys supplied by the new operator. The new operator should check on-chain that `nextColdKeyHash` is the key they supplied, and then immediately perform a cold key action of their own. That action raises the OCert counter, which invalidates every OCert of the previous operator, and replaces the hot credential, which drops any votes cast through it. The new hot credential can then update the reward account, owners and other parameters by re-registration, with the signatures of any new owners as today. The previous operator still holds the secret keys behind the current VRF and BLS key lists, so the new operator must also register new lists. Until they activate, two epochs later, the previous operator can still cast the pool's Leios and Peras votes. VRF keys alone cannot produce blocks without a valid OCert.
+- **Separation of duties.** The cold key only appoints credentials and can stay offline between rotations, while the hot credential handles routine ledger actions. A script hot credential allows multi-signature, threshold or time-locked control of these actions, and the cold key chain can always replace it.
+
+### KES is unchanged
+
+KES already reveals a fresh Ed25519 key for each 36-hour period. The remaining exposure of KES is the cold-key signature on the OCert, which the cold key chain addresses.
+
+### Rotating script credentials
+
+A Plutus script credential can enforce rotation without ledger support: the script stores the hash of the currently authorized key in its datum and requires every spend to appoint the next one. Using such a script as the pool hot credential bounds the exposure of the hot key in the same way the cold key chain does. The same pattern applies to other long-lived credentials, such as DRep, constitutional committee and stake credentials. Those are out of scope for this CIP.
 
 ## Path to Active
 
