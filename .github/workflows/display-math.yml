@@ -1,0 +1,28 @@
+name: display math
+
+on:
+  pull_request:
+    paths:
+      - 'CIP-*/**/*.md'
+      - 'CPS-*/**/*.md'
+      - '.github/scripts/check_display_math.py'
+      - '.github/workflows/display-math.yml'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check display math in changed CIP and CPS files
+        run: |
+          mapfile -t FILES < <(git diff --name-only --diff-filter=ACMR "origin/${GITHUB_BASE_REF}...HEAD" | grep -E '^(CIP|CPS)-[^/]+/.+\.md$' || true)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No CIP or CPS Markdown files changed"
+            exit 0
+          fi
+          python3 .github/scripts/check_display_math.py "${FILES[@]}"
